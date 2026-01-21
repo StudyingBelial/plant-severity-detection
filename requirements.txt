@@ -1,1 +1,9 @@
 kagglehub
+tqdm
+numpy
+torch
+scipy
+torchvision
+PIL
+transformers
+cv2
