@@ -1,95 +1,90 @@
-"""
-Docstring for resizer
-
-Running this file resizes all the images in RAW_DATA var and stores them in TARGET_ROOT var
-"""
-
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from tqdm import tqdm
 import os
 import cv2
 import numpy as np
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from tqdm import tqdm
 
-get_image_paths = lambda folder_path: [file for file in os.listdir(folder_path) if os.path.isfile(os.path.join(folder_path, file))]
+def get_image_paths(folder_path):
+    return [os.path.join(folder_path, f) for f in os.listdir(folder_path) 
+            if os.path.isfile(os.path.join(folder_path, f))]
 
-def resize_and_save_images(
-    image_paths,
-    src_root,
-    dst_root,
-    size=(224, 224),
-    jpeg_quality=95
-):
+def resize_and_save_images(image_paths, src_root, dst_root, size=(224, 224), jpeg_quality=95):
     for src_path in image_paths:
-        # Read image
         img = cv2.imread(src_path)
         if img is None:
             continue
 
-        # Resize (best for downscaling)
         resized = cv2.resize(img, size, interpolation=cv2.INTER_AREA)
-
-        # Preserve relative directory structure
+        
+        # Calculate relative path from the RAW_DATA_PATH to maintain folder structure
         rel_path = os.path.relpath(src_path, src_root)
         dst_path = os.path.join(dst_root, rel_path)
 
-        # Ensure output directory exists
         os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+        cv2.imwrite(dst_path, resized, [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality])
 
-        # Save JPEG
-        cv2.imwrite(
-            dst_path,
-            resized,
-            [cv2.IMWRITE_JPEG_QUALITY, jpeg_quality]
-        )
-
-def _process_batch(batch, root_path = "resized"):
+def _process_batch(batch, src_root, dst_root):
     resize_and_save_images(
         image_paths=batch,
-        src_root=RAW_DATA_PATH,
-        dst_root=root_path
+        src_root=src_root,
+        dst_root=dst_root
     )
 
 if __name__ == "__main__":
     RAW_DATA_PATH = "raw_dataset"
     TARGET_ROOT = "resized_dataset"
+    SUBSETS = ["train", "valid"]
     
-    subsets = ["train", "valid"]
+    # 1. Identify all plants that have a 'blight' version across BOTH subsets first
+    all_subset_folders = []
+    for s in SUBSETS:
+        p = os.path.join(RAW_DATA_PATH, s)
+        if os.path.exists(p):
+            all_subset_folders.extend(os.listdir(p))
+    
+    # Get unique plant names that have 'blight' folders anywhere in the dataset
+    blighted_plants = list(set([f.split("_", 1)[0] for f in all_subset_folders if "blight" in f.lower()]))
+    print(f"Detected plants with blight: {blighted_plants}")
+
     all_full_paths = []
 
-    for subset in subsets:
+    # 2. Collect images from each subset based on the master plant list
+    for subset in SUBSETS:
         subset_path = os.path.join(RAW_DATA_PATH, subset)
         if not os.path.exists(subset_path):
-            print(f"Warning: {subset_path} does not exist. Skipping.")
+            print(f"Warning: {subset_path} not found.")
             continue
             
-        all_folders = os.listdir(subset_path)
+        folders_in_subset = os.listdir(subset_path)
         
-        # Filter logic to identify plants with blight and keep only blight/healthy versions
-        blighted_plants = list(set([folder.split("_", 1)[0] for folder in all_folders if "blight" in folder.lower()]))
-        blighted_to_read = [folder for folder in all_folders if any(plant in folder for plant in blighted_plants)]
-        filtered_to_read = [folder for folder in blighted_to_read if ("blight" in folder.lower() or "healthy" in folder.lower()) and not "corn" in folder.lower()]
+        # Filter: Must be in our master plant list, must be 'blight' or 'healthy', exclude 'corn'
+        filtered_folders = [
+            f for f in folders_in_subset 
+            if any(plant in f for plant in blighted_plants) 
+            and ("blight" in f.lower() or "healthy" in f.lower())
+            and "corn" not in f.lower()
+        ]
         
-        # Construct paths for this subset
-        to_read_dir_paths = [os.path.join(subset_path, folder) for folder in filtered_to_read]
-
-        folder_to_images = {}
-        for item in to_read_dir_paths:
-            folder_to_images[item] = get_image_paths(item)
-            
-        for folder_path, filenames in folder_to_images.items():
-            for filename in filenames:
-                full_path = os.path.join(folder_path, filename)
-                all_full_paths.append(full_path)
+        subset_image_count = 0
+        for folder in filtered_folders:
+            folder_full_path = os.path.join(subset_path, folder)
+            images = get_image_paths(folder_full_path)
+            all_full_paths.extend(images)
+            subset_image_count += len(images)
+        
+        print(f"Found {subset_image_count} images in '{subset}'")
 
     if not all_full_paths:
-        print("No images found to process.")
+        print("No images found. Check your folder names and RAW_DATA_PATH.")
         exit()
 
+    # 3. Process with ThreadPool
+    print(f"Total images to process: {len(all_full_paths)}")
     chunked_full_paths = [list(chunk) for chunk in np.array_split(all_full_paths, 100) if len(chunk) > 0]
 
-    futures = []
     with ThreadPoolExecutor(max_workers=5) as executor:
-        for batch in chunked_full_paths:
-            futures.append(executor.submit(_process_batch, batch, TARGET_ROOT))
-        for future in tqdm(as_completed(futures), total=len(futures), desc="Chunks completed"):
-            future.result()  # Propagate exceptions if any
+        futures = [executor.submit(_process_batch, batch, RAW_DATA_PATH, TARGET_ROOT) for batch in chunked_full_paths]
+        for future in tqdm(as_completed(futures), total=len(futures), desc="Resizing Progress"):
+            future.result() 
+
+    print("Processing complete.")

@@ -147,7 +147,7 @@ if __name__ == "__main__":
     else:
         print("Cuda Not Found!")
     
-    RAW_DATA_PATH = "resized_dataset"
+    RAW_DATA_PATH = "filtered_dataset"
     subsets = ["train", "valid"]
     all_full_paths = []
 
@@ -170,6 +170,6 @@ if __name__ == "__main__":
 
     print("Mapped! Now Processing!")
         
-    isolate_leaves_fast(all_full_paths, src_root=RAW_DATA_PATH, output_root="isolated_dataset", model = MODEL, processor = PROCESSOR, device = device, batch_size=10)
+    isolate_leaves_fast(all_full_paths, src_root=RAW_DATA_PATH, output_root="isolated_dataset", model = MODEL, processor = PROCESSOR, device = device, batch_size=8)
     
     print("Filtering done successfully")
