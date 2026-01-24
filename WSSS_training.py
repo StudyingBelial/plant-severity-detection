@@ -1,4 +1,6 @@
 import torch
+import logging
+import sys
 # Core library for creating and manipulating tensors, performing computations, and enabling GPU acceleration in deep learning workflows.
 
 import torch.nn as nn
@@ -274,7 +276,7 @@ def get_model():
     try:
         model = models.convnext_tiny(weights="DEFAULT")
     except:
-        print("ConvNeXt not found in torchvision, falling back to ResNet18 but this is not recommended for severity.")
+        logging.info("ConvNeXt not found in torchvision, falling back to ResNet18 but this is not recommended for severity.")
         model = models.resnet18(weights="DEFAULT")
     
     # Check if it is ConvNeXt or ResNet (fallback)
@@ -316,7 +318,10 @@ def get_model():
     return model.to(DEVICE)
 
 def train_model(model, train_dataloader, val_dataloader, criterion, optimizer, epochs, scheduler=None):
-    print(f"Training Started")
+    # Ensure directory exists
+    os.makedirs("cam_models", exist_ok=True)
+
+    logging.info(f"Training Started")
     # Dictionary to store history for all metrics
     history = {
         'train_loss': [], 'val_loss': [],
@@ -334,7 +339,7 @@ def train_model(model, train_dataloader, val_dataloader, criterion, optimizer, e
         # Lists to store predictions and labels for metric calculation
         train_preds, train_labels = [], []
         
-        print("Running DataLoader")
+        # logging.info("Running DataLoader") # Reduced logging verbosity
         for batch in train_dataloader:
             
             images = batch["image"].to(DEVICE)
@@ -372,7 +377,7 @@ def train_model(model, train_dataloader, val_dataloader, criterion, optimizer, e
         val_loss = 0.0
         val_preds, val_labels = [], []
         
-        print("Val Loaders")
+        # logging.info("Val Loaders")
         with torch.no_grad():
             for batch in val_dataloader:
                 images = batch["image"].to(DEVICE)
@@ -419,7 +424,7 @@ def train_model(model, train_dataloader, val_dataloader, criterion, optimizer, e
         history['train_rec'].append(t_rec)
         history['val_rec'].append(v_rec)
         
-        print(f"Epoch {epoch+1}/{epochs} | Loss: {epoch_train_loss:.4f}/{epoch_val_loss:.4f} | "
+        logging.info(f"Epoch {epoch+1}/{epochs} | Loss: {epoch_train_loss:.4f}/{epoch_val_loss:.4f} | "
             f"Prec: {t_prec:.4f}/{v_prec:.4f} | Rec: {t_rec:.4f}/{v_rec:.4f}")
         
         # Step the scheduler
@@ -428,11 +433,11 @@ def train_model(model, train_dataloader, val_dataloader, criterion, optimizer, e
         if epoch_val_loss < best_val_loss:
             best_val_loss = epoch_val_loss
             torch.save(model.state_dict(), "cam_models/best_model.pth")
-            print("Saved Best Model")
+            logging.info("Saved Best Model")
             
-    print("Training Complete")
+    logging.info("Training Complete")
     torch.save(model.state_dict(), "cam_models/final_model.pth")
-    print("Saved Final Model")
+    logging.info("Saved Final Model")
     return history
 
 def plot_model_statistics(history):
@@ -472,7 +477,8 @@ def plot_model_statistics(history):
     plt.tight_layout()
 
     # SAVE instead of show
-    plt.savefig("training_metrics.png", dpi=300, bbox_inches="tight")
+    os.makedirs("figures", exist_ok=True)
+    plt.savefig("figures/training_metrics.png", dpi=300, bbox_inches="tight")
     plt.close()   # recommended when saving in training loops
 
 def calculate_severity(image, heatmap, intensity_threshold=0.2, area_threshold=0.1):
@@ -505,7 +511,7 @@ def calculate_severity(image, heatmap, intensity_threshold=0.2, area_threshold=0
     return severity
 
 def run_zero_baseline_test(model, dataset, num_samples=50):
-    print(f"Running Zero-Baseline Test on {num_samples} Healthy images...")
+    logging.info(f"Running Zero-Baseline Test on {num_samples} Healthy images...")
     
     # Filter for healthy indices (Label 0)
     if hasattr(dataset, 'df'):
@@ -530,7 +536,7 @@ def run_zero_baseline_test(model, dataset, num_samples=50):
     severities = []
     model.eval()
     
-    print(f"Found {len(healthy_indices)} healthy samples.")
+    logging.info(f"Found {len(healthy_indices)} healthy samples.")
     
     # 1. Disable gradient tracking globally for the setup parts
     # We only enable it specifically for Grad-CAM
@@ -592,13 +598,99 @@ def run_zero_baseline_test(model, dataset, num_samples=50):
     mean_sev = np.mean(severities)
     max_sev = np.max(severities)
     
-    print(f"\nZero-Baseline Results:")
-    print(f"Mean Severity on Healthy: {mean_sev:.2f}% (Target: < 1%)")
-    print(f"Max Severity on Healthy: {max_sev:.2f}%")
+    logging.info(f"\nZero-Baseline Results:")
+    logging.info(f"Mean Severity on Healthy: {mean_sev:.2f}% (Target: < 1%)")
+    logging.info(f"Max Severity on Healthy: {max_sev:.2f}%")
     
     return severities
 
+def get_severity_annotations(model, dataloaders, device):
+    """
+    Iterates through provided dataloaders and calculates severity for blighted leaves.
+    """
+    model.eval()
+    blighted_data = []
+    healthy_data = []
+    
+    # We use GradCAM logic to get the heatmaps for severity calculation
+    # Ensure the model is on the correct device
+    model.to(device)
+
+    print(f"Starting annotation for {len(dataloaders)} split(s)...")
+
+    for loader_name, loader in dataloaders.items():
+        print(f"Processing {loader_name}...")
+        for batch in tqdm(loader):
+            images = batch["image"].to(device)
+            masks = batch["mask"].to(device)  # Leaf masks generated by your dataset class
+            labels = batch["labels"].to(device).view(-1)
+            paths = batch["path"]
+            
+            # 1. Forward pass to get activations (using your existing hook logic)
+            with torch.no_grad():
+                _ = model(images)
+                # Access the activations stored by 'apply_mask_hook' in your Grad-CAM layer
+                # Assuming your model has 'grad_cam_layer' as defined in your notebook
+                # If not, we can use the mean of the last feature map:
+                activations = model.grad_cam_layer.stored_activations
+            
+            # 2. Process each image in the batch
+            for i in range(images.size(0)):
+                path = paths[i]
+                label = labels[i].item()
+                
+                if label == 1: # Blighted
+                    # Generate heatmap for this specific image from activations
+                    # Mean across channels, then normalize
+                    act = activations[i].mean(dim=0).cpu().numpy()
+                    
+                    # Normalize heatmap 0-1
+                    act_min, act_max = act.min(), act.max()
+                    heatmap = (act - act_min) / (act_max - act_min + 1e-8)
+                    
+                    # Resize heatmap to 224x224 (image size)
+                    heatmap_resized = cv2.resize(heatmap, (224, 224))
+                    
+                    # Apply the leaf mask (to ignore background noise)
+                    leaf_mask = masks[i].cpu().numpy().squeeze()
+                    masked_heatmap = heatmap_resized * leaf_mask
+                    
+                    # Calculate Severity:
+                    # Threshold the heatmap (e.g., pixels > 0.5 intensity are considered 'blighted')
+                    blighted_pixels = np.sum(masked_heatmap > 0.5)
+                    total_leaf_pixels = np.sum(leaf_mask > 0.5)
+                    
+                    severity_score = (blighted_pixels / (total_leaf_pixels + 1e-8)) * 100
+                    
+                    blighted_data.append({
+                        "filepath": path,
+                        "severity_score": severity_score,
+                        "split": loader_name
+                    })
+                else: # Healthy
+                    healthy_data.append({
+                        "filepath": path,
+                        "severity_score": 0.0,
+                        "split": loader_name
+                    })
+
+    return pd.DataFrame(blighted_data), pd.DataFrame(healthy_data)
+
 if __name__ == "__main__":
+    
+    # --- Logging Setup ---
+    os.makedirs("logs", exist_ok=True)
+    
+    # Configure logging to write to both file and console
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(message)s', # Scanter format for cleaner log
+        handlers=[
+            logging.FileHandler("logs/WSSS_training_log.txt", mode='a'),
+            logging.StreamHandler(sys.stdout)
+        ]
+    )
+    
     ROOT_FOLDER = "filtered_dataset"
 
     images_path = {}
@@ -611,7 +703,7 @@ if __name__ == "__main__":
 
     all_paths = [individual for item in images_path.values() for individual in item]
     blighted = [1 if "blight" in path.lower() else 0 for path in all_paths]
-    print(f"Total images: {len(all_paths)}")
+    logging.info(f"Total images: {len(all_paths)}")
     num_blighted = sum(blighted)
     total_images = len(blighted)
     
@@ -619,21 +711,22 @@ if __name__ == "__main__":
     total_samples = len(all_paths)
     fraction = num_blighted / total_samples
 
-    print(f"Total samples: {total_samples}")
-    print(f"Blighted samples: {num_blighted}")
-    print(f"Fraction of blighted samples: {fraction:.4f}")
+    logging.info(f"Total samples: {total_samples}")
+    logging.info(f"Blighted samples: {num_blighted}")
+    logging.info(f"Fraction of blighted samples: {fraction:.4f}")
 
     df = pd.DataFrame({
         "path": all_paths, 
         "blight": blighted
     })
-    csv_file_path = f"{ROOT_FOLDER}.csv"
+    os.makedirs("csv", exist_ok=True)
+    csv_file_path = os.path.join("csv", f"{ROOT_FOLDER}.csv")
     df.to_csv(csv_file_path, index=False)
     
     
     df = pd.read_csv(csv_file_path)
 
-    # Ensure no duplicates in the source data
+    logging.info("Ensuring no duplicates in the source data")
     df = df.drop_duplicates(subset=["path"])
 
     train_df, test_df = train_test_split(df, test_size=0.2, random_state=42)
@@ -641,13 +734,13 @@ if __name__ == "__main__":
     # Verify no overlap
     assert len(set(train_df["path"]) & set(test_df["path"])) == 0, "Overlap detected between train and test splits!"
 
-    train_path = "train_split.csv"
-    test_path =  "test_split.csv"
+    train_path = os.path.join("csv", "train_split.csv")
+    test_path =  os.path.join("csv", "test_split.csv")
 
     train_df.to_csv(train_path, index=False)
     test_df.to_csv(test_path, index=False)
 
-    print("Split complete. No duplicates found between sets.")
+    logging.info("Split complete. No duplicates found between sets.")
     
     train_dataset = ImageDataset(csv_file=train_path, is_train=True)
     test_dataset = ImageDataset(csv_file=test_path, is_train=False)
@@ -688,7 +781,7 @@ if __name__ == "__main__":
         val_dataloader=val_dataloader, 
         criterion=LOSS_FNC, 
         optimizer=OPTIMIZER,
-        epochs=9,      # Slightly more epochs to stabilize
+        epochs=8, 
         scheduler=SCHEDULER)
     
     plot_model_statistics(history)
@@ -711,14 +804,14 @@ if __name__ == "__main__":
     layers_to_fuse = []
     if hasattr(MODEL, 'features'):
         # ConvNeXt: Use stage 3 (features[5]) and stage 4 (features[7])
-        print("Using Multi-Scale CAM (ConvNeXt Stage 3 + 4)")
+        logging.info("Using Multi-Scale CAM (ConvNeXt Stage 3 + 4)")
         if len(MODEL.features) >= 8:
             layers_to_fuse = [MODEL.features[5], MODEL.features[7]]
         else:
             layers_to_fuse = [MODEL.features[-1]]
     else:
         # ResNet: Use layer3 and layer4
-        print("Using Multi-Scale CAM (ResNet Layer 3 + 4)")
+        logging.info("Using Multi-Scale CAM (ResNet Layer 3 + 4)")
         layers_to_fuse = [MODEL.layer3, MODEL.layer4]
 
     # Forward pass to get probabilities for class selection
@@ -795,7 +888,7 @@ if __name__ == "__main__":
         # Fallback to old behavior if no context
         severity_percentage = calculate_severity(original_img, heatmap_large)
 
-    print(f"Severity Score: {severity_percentage:.2f}%")
+    logging.info(f"Severity Score: {severity_percentage:.2f}%")
     # ------------------------------
 
     # Convert heatmap to a color "jet" map (Red = High Activation)
@@ -804,25 +897,27 @@ if __name__ == "__main__":
 
     # Blend original image with heatmap
     overlay = cv2.addWeighted(original_img, 0.5, heatmap_color, 0.5, 0)
-
-    # Show Result
-    plt.figure(figsize=(12, 6))
-    plt.title(f"Original: {os.path.basename(img_path)}")
-    plt.imshow(original_img)
-    plt.axis("off")
-    plt.show()
-
-    plt.figure(figsize=(12, 6))
-    plt.title(f"Grad-CAM Heatmap (Sev: {severity_percentage:.1f}%)")
-    plt.imshow(heatmap_large, cmap='jet')
-    plt.axis("off")
-    plt.show()
-    plt.figure(figsize=(12, 6))
-    plt.title(f"Overlay: {prediction}")
-    plt.imshow(overlay)
-    plt.axis("off")
-
-    plt.tight_layout()
-    plt.show()
     
     run_zero_baseline_test(MODEL, test_dataset)
+    
+    MODEL = get_model()
+    # Define the loaders to process
+    loaders_to_process = {
+        "train": train_dataloader,
+        "test": val_dataloader
+    }
+
+    # Ensure model is loaded with best weights
+    MODEL.load_state_dict(torch.load("cam_models/best_model.pth"))
+
+    # Run the annotation
+    df_blighted, df_healthy = get_severity_annotations(MODEL, loaders_to_process, DEVICE)
+
+    # Save to separate CSV files
+    os.makedirs("csv", exist_ok=True)
+    df_blighted.to_csv(os.path.join("csv", "blighted_severity_scores.csv"), index=False)
+    df_healthy.to_csv(os.path.join("csv", "healthy_leaf_paths.csv"), index=False)
+
+    print("\nSuccess!")
+    print(f"Total Blighted Annotations: {len(df_blighted)}")
+    print(f"Total Healthy Annotations: {len(df_healthy)}")
