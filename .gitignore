@@ -1,8 +1,17 @@
 *.zip
 *.csv
+*.png
+*.pth
+*.txt
+*.json
+
 /new-plant-diseases-dataset
 /raw_dataset
 /resized_dataset
 /isolated_dataset
 /grouped_dataset
 /filtered_dataset
+/cam_models
+/logs
+/csv
+/figures
